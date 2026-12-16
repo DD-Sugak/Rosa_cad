@@ -81,7 +81,12 @@ class ModelScene(QGraphicsScene):
         self.rod_bounds, self.node_points = [], []
         areas = [max(float(r["A"]), 1e-300) for r in rods]
         logs = [math.log10(v) for v in areas]
-        lo, hi = min(logs), max(logs)
+        # Normalize the log-area range to a perceptually clear stroke width.
+        # This makes small areas (e.g. 0.01 vs 1 m²) visibly different while
+        # keeping all rods selectable and preventing extreme values dominating.
+        min_thickness, max_thickness = 10.0, 46.0
+        log_min, log_max = min(logs), max(logs)
+        log_span = max(log_max - log_min, 1e-12)
 
         for i, rod in enumerate(rods):
             w = widths[i]
@@ -90,7 +95,10 @@ class ModelScene(QGraphicsScene):
             self.rod_bounds.append((x1, x2, cy))
             self.node_points.append((x1, cy))
             selected = i in selected_rods
-            thick = 9.0 if hi == lo else 6.0 + (logs[i] - lo) / (hi - lo) * 22.0
+            area_ratio = (logs[i] - log_min) / log_span
+            # Smooth curve gives a useful minimum visual contrast between
+            # neighboring sizes without implying literal physical scale.
+            thick = min_thickness + (max_thickness - min_thickness) * area_ratio ** 0.82
 
             rect = QGraphicsRectItem(x1, cy - thick / 2, w, thick)
             # Выделение обозначаем более светлым оттенком, а не почти чёрной заливкой:
@@ -149,13 +157,15 @@ class ModelScene(QGraphicsScene):
             node = nodes[i]
             selected = i in selected_nodes
             if node["support"]:
-                self.add_line(nx, ny - 28, nx, ny + 28, DARK, 3)
+                sup_line = self.add_line(nx, ny - 30, nx, ny + 30, DARK, 3)
+                sup_line.setZValue(6)
                 side = -1 if i == 0 else (1 if i == len(self.node_points) - 1 else -1)
                 for k in range(-24, 25, 9):
                     if side < 0:
-                        self.add_line(nx - 13, ny + k + 8, nx, ny + k, DARK, 1.2)
+                        h_line = self.add_line(nx - 13, ny + k + 8, nx, ny + k, DARK, 1.3)
                     else:
-                        self.add_line(nx, ny + k + 8, nx + 13, ny + k, DARK, 1.2)
+                        h_line = self.add_line(nx, ny + k + 8, nx + 13, ny + k, DARK, 1.3)
+                    h_line.setZValue(6)
 
             # Сила геометрически начинается в центре узла. Сначала рисуем
             # стрелку, затем узел поверх её начала: линия выходит из центра,
@@ -266,14 +276,6 @@ class ModelView(QGraphicsView):
         self.setFrameShape(QGraphicsView.Shape.NoFrame)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
         self._pan=False; self._last=None
-
-    def paintEvent(self, event):
-        # Закрываем индикатор только после того, как Qt действительно нарисовал
-        # сцену. Это убирает паузу с белым экраном после исчезновения загрузки.
-        super().paintEvent(event)
-        if getattr(self.owner, "_editor_ready_to_paint", False) and getattr(self.owner, "_loading_dialog", None) is not None:
-            self.owner._editor_ready_to_paint = False
-            QTimer.singleShot(0, self.owner._finish_loading_dialog)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

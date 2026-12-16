@@ -2,13 +2,15 @@
 import json, os, math, sys, subprocess, shutil
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QIcon, QPixmap, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QIcon, QPixmap, QFont, QKeySequence, QAction
 from PySide6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QPushButton,QFrame,QSplitter,QListWidget,QListWidgetItem,QTabWidget,QLineEdit,
     QCheckBox,QScrollArea,QMessageBox,QFileDialog,QStatusBar,QMenu,QToolBar,
     QSizePolicy,QGroupBox,QFormLayout,QAbstractItemView,QProgressDialog)
 from config import *
 from graphics import ModelScene, ModelView
+from solver import RosaSolver
+from postprocessor import PostprocessorWidget
 
 class RosaCAD(QMainWindow):
     def __init__(self):
@@ -19,7 +21,7 @@ class RosaCAD(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(1440,900)
         self.setMinimumSize(1050,680)
-        self.project=None; self.project_path=None
+        self.project=None; self.project_path=None; self.last_results=None; self.last_solver=None
         self._saved_snapshot = None
         self.sel_rods=set(); self.sel_nodes=set()
         self.selected_type=None; self.selected_index=None
@@ -163,28 +165,85 @@ class RosaCAD(QMainWindow):
         if not self._intro_done:
             self._intro_done=True; QTimer.singleShot(350,lambda:self.play("meow"))
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Windows 11/10 native title bar tint, matching ROSA CAD pink theme.
+        try:
+            import ctypes
+            from ctypes import wintypes
+            hwnd = int(self.winId())
+            caption_color = 35  # DWMWA_CAPTION_COLOR
+            pink = 0x00F5E8F2  # BGR COLORREF for a very pale pink
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd), caption_color, ctypes.byref(wintypes.DWORD(pink)), ctypes.sizeof(wintypes.DWORD)
+            )
+        except Exception:
+            pass  # Non-Windows platforms or unsupported OS versions keep native styling.
+
     def _clear(self):
         self.setCentralWidget(QWidget())
 
-    def show_editor(self):
+    def _show_loading_screen(self, message="Создаём новый проект…"):
+        from PySide6.QtWidgets import QApplication, QProgressBar
+        self.statusBar().showMessage(message)
+        overlay = QWidget()
+        overlay.setObjectName("home")
+        bg = ASSETS / "bg.png"
+        if bg.exists():
+            overlay.setStyleSheet(f"QWidget#home {{border-image:url('{bg.as_posix()}') 0 0 0 0 stretch stretch;}}")
+        lay = QVBoxLayout(overlay)
+        lay.setContentsMargins(30, 30, 30, 30)
+        lay.addStretch()
+        card = QFrame()
+        card.setObjectName("card")
+        card.setMaximumWidth(480)
+        card.setStyleSheet(f"QFrame#card {{background:rgba(255,255,255,242); border:2px solid {DARK}; border-radius:20px;}}")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(36, 28, 36, 28)
+        c_lay.setSpacing(12)
+        title = QLabel("ROSA CAD")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet(f"font-family:'{FONTS['title']}';font-size:30pt;color:{DARK};")
+        lbl = QLabel(message)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setStyleSheet(f"font-family:'{FONTS['bold']}';font-size:14pt;color:{TEXT};")
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(12)
+        bar.setStyleSheet(f"""
+            QProgressBar {{
+                background:{LIGHT}; border:1px solid {DARK}; border-radius:6px;
+            }}
+            QProgressBar::chunk {{
+                background:{PINK}; border-radius:5px;
+            }}
+        """)
+        c_lay.addWidget(title)
+        c_lay.addWidget(lbl)
+        c_lay.addWidget(bar)
+        holder = QHBoxLayout()
+        holder.addStretch()
+        holder.addWidget(card)
+        holder.addStretch()
+        lay.addLayout(holder)
+        lay.addStretch()
+        self.setCentralWidget(overlay)
+        self.repaint()
+        QApplication.processEvents()
+
+    def show_editor(self, loading_message="Подготавливаем рабочее поле…"):
+        self._show_loading_screen(loading_message)
+        QTimer.singleShot(30, self._build_editor_ui)
+
+    def _build_editor_ui(self):
         if self.project is None:
             self.project=empty_project()
             self._mark_project_saved()
-        # Индикатор остаётся на экране до первого полноценного кадра редактора.
-        # Раньше он закрывался сразу после создания виджетов, ещё до того,
-        # как Qt успевал построить и нарисовать сцену — пользователь видел белое поле.
-        from PySide6.QtWidgets import QApplication
-        self._editor_ready_to_paint = False
-        progress = QProgressDialog("Создаём рабочее поле…", None, 0, 0, self)
-        progress.setWindowTitle("ROSA CAD")
-        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
-        progress.setCancelButton(None)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        self._loading_dialog = progress
-        progress.show()
-        QApplication.processEvents()
+        # Построение редактора выполняется без модального окна загрузки:
+        # создание виджетов синхронное и обычно занимает доли секунды.
+        # Модальный QProgressDialog здесь блокировал события клавиатуры и мыши,
+        # а его закрытие зависело от paintEvent и таймера.
         self._clear()
         central=QWidget(); outer=QVBoxLayout(central); outer.setContentsMargins(10,10,10,8); outer.setSpacing(8)
         bar=QHBoxLayout()
@@ -194,8 +253,16 @@ class RosaCAD(QMainWindow):
         self.title_label.setStyleSheet(f"font-family:'{FONTS['bold']}';font-size:15pt;color:{DARK};")
         bar.addWidget(self.title_label); bar.addStretch()
         for text,fn in [("На главную",self.back_home),("Новый",self.new_project),("Открыть",self.open_project),("Сохранить",self.save_project),("Сохранить как",self.save_project_as),("Диагностика",self.run_diagnostics)]:
-            bar.addWidget(self.make_button(text,fn,text=="Сохранить"))
+            bar.addWidget(self.make_button(text,fn,False))
+        self.calc_btn = self.make_button("▶ Рассчитать", self.run_calculation, True)
+        bar.addWidget(self.calc_btn)
         outer.addLayout(bar)
+        self.mode_tabs = QTabWidget()
+        preprocessor_tab = QWidget()
+        prep_layout = QVBoxLayout(preprocessor_tab)
+        prep_layout.setContentsMargins(8, 8, 8, 8)
+        prep_layout.setSpacing(8)
+
         tools=QHBoxLayout()
         for text,fn in [("＋ Добавить стержень",self.add_rod),("− Удалить выбранные",self.delete_selected),("Дублировать",self.duplicate_selected),("Сброс масштаба",self.zoom_reset)]:
             tools.addWidget(self.make_button(text,fn))
@@ -205,7 +272,8 @@ class RosaCAD(QMainWindow):
         self.q_position_check.toggled.connect(self.toggle_q_position)
         tools.addWidget(self.dims_check); tools.addWidget(self.sound_check); tools.addWidget(self.q_position_check); tools.addStretch()
         self.zoom_label=QLabel("Масштаб: 100%"); tools.addWidget(self.zoom_label)
-        outer.addLayout(tools)
+        prep_layout.addLayout(tools)
+
         splitter=QSplitter(Qt.Orientation.Horizontal); self.splitter=splitter
         left=QWidget(); ll=QVBoxLayout(left); ll.setContentsMargins(0,0,0,0)
         self.scene=ModelScene(self); self.view=ModelView(self.scene,self)
@@ -226,7 +294,13 @@ class RosaCAD(QMainWindow):
         self.panel_scroll=QScrollArea(); self.panel_scroll.setWidgetResizable(True)
         self.panel_body=QWidget(); self.panel_layout=QVBoxLayout(self.panel_body); self.panel_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.panel_scroll.setWidget(self.panel_body); rl.addWidget(self.panel_scroll)
-        splitter.addWidget(right); splitter.setSizes([1050,340]); outer.addWidget(splitter,1)
+        splitter.addWidget(right); splitter.setSizes([1050,340]); prep_layout.addWidget(splitter,1)
+
+        self.postprocessor = PostprocessorWidget(self)
+        self.mode_tabs.addTab(preprocessor_tab, "Препроцессор (конструкция и нагрузки)")
+        self.mode_tabs.addTab(self.postprocessor, "Постпроцессор (эпюры, графики, отчёт)")
+        self.mode_tabs.currentChanged.connect(self._on_mode_tab_changed)
+        outer.addWidget(self.mode_tabs, 1)
         self.setCentralWidget(central)
         self.refresh_lists(); self.refresh_panel()
         self.scene.selectionChanged.connect(self.scene_selection_changed)
@@ -236,12 +310,9 @@ class RosaCAD(QMainWindow):
         # размеры. Иначе первый кадр рассчитывался по промежуточному viewport,
         # а после движения правой панели внезапно пересчитывался правильно.
         QTimer.singleShot(120, self._finish_editor_layout)
-        # Страховка на случай, если окно скрыто и первый paintEvent не приходит.
-        QTimer.singleShot(15000, self._finish_loading_dialog)
 
     def _finish_editor_layout(self):
         if not hasattr(self, "view") or not hasattr(self, "scene"):
-            self._finish_loading_dialog()
             return
         from PySide6.QtWidgets import QApplication
         # Даём Qt завершить layout и вычислить фактическую ширину viewport
@@ -263,23 +334,22 @@ class RosaCAD(QMainWindow):
         self.view.resetTransform()
         self.scene.rebuild()
         self.zoom_label.setText("Масштаб: 100%")
-        self._editor_ready_to_paint = True
         self.view.viewport().update()
 
-    def _finish_loading_dialog(self):
-        dialog = getattr(self, "_loading_dialog", None)
-        if dialog is not None:
-            dialog.close()
-            dialog.deleteLater()
-            self._loading_dialog = None
-
     def refresh_lists(self):
+        # Preserve list selection after parameter edits. Clearing the lists used
+        # to silently remove their selection, making the property panel appear
+        # to stop editing the selected object after the first committed field.
         self.rod_list.blockSignals(True); self.node_list.blockSignals(True)
         self.rod_list.clear(); self.node_list.clear()
         for i,r in enumerate(self.project["rods"]):
             self.rod_list.addItem(f"{i+1}. L={r['L']:g} м | A={r['A']:g} м² | q={r['q']:g}")
+            if i in self.sel_rods:
+                self.rod_list.item(i).setSelected(True)
         for i,n in enumerate(self.project["nodes"]):
             self.node_list.addItem(f"{i+1}. F={n['F']:g} Н | {'Опора' if n['support'] else 'Свободный'}")
+            if i in self.sel_nodes:
+                self.node_list.item(i).setSelected(True)
         self.rod_list.blockSignals(False); self.node_list.blockSignals(False)
 
     def refresh_scene(self):
@@ -340,26 +410,66 @@ class RosaCAD(QMainWindow):
             widget.clearSelection(); widget.item(index).setSelected(True)
 
     def _install_shortcuts(self):
-        shortcuts = {
-            "Delete": self.delete_selected,
-            "Ctrl+D": self.duplicate_selected,
-            "Ctrl+S": self.save_project,
-            "Ctrl+Shift+S": self.save_project_as,
-            "Ctrl+N": self.new_project,
-            "Ctrl+O": self.open_project,
-            "Ctrl+0": self.zoom_reset,
-            "F": self.zoom_fit,
-            "Escape": self.clear_selection,
-        }
-        self._shortcuts=[]
-        for sequence, callback in shortcuts.items():
-            shortcut=QShortcut(QKeySequence(sequence), self)
-            # ApplicationShortcut устраняет потерю сочетаний, когда фокус
-            # находится внутри QGraphicsView или другого дочернего виджета.
-            # В приложении одновременно открывается одно главное окно.
-            shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
-            shortcut.activated.connect(callback)
-            self._shortcuts.append(shortcut)
+        """Install a single, stable set of shortcuts on the main window.
+
+        Remove actions from the previous editor instance before rebuilding. This
+        prevents duplicate/stale callbacks after New/Open/return-to-editor.
+        """
+        from PySide6.QtWidgets import QApplication, QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox
+        for action in getattr(self, "_shortcut_actions", []):
+            self.removeAction(action)
+            action.deleteLater()
+        self._shortcut_actions=[]
+
+        mapping = [
+            ("Delete", self.delete_selected, True),
+            ("Ctrl+D", self.duplicate_selected, False),
+            ("Ctrl+S", self.save_project, False),
+            ("Ctrl+Shift+S", self.save_project_as, False),
+            ("Ctrl+N", self.new_project, False),
+            ("Ctrl+O", self.open_project, False),
+            ("Ctrl+0", self.zoom_reset, False),
+            ("F", self.zoom_fit, True),
+            ("Escape", self.clear_selection, False),
+            ("F5", self.run_calculation, False),
+        ]
+        editable_types = (QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox)
+        def make_guarded(sequence, callback, edit_guard):
+            def run():
+                focus = QApplication.focusWidget()
+                if edit_guard and isinstance(focus, editable_types):
+                    return
+                if edit_guard and isinstance(focus, QComboBox) and focus.isEditable():
+                    return
+                callback()
+            return run
+        for sequence, callback, edit_guard in mapping:
+            action=QAction(self)
+            action.setShortcut(QKeySequence(sequence))
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.triggered.connect(make_guarded(sequence, callback, edit_guard))
+            self.addAction(action)
+            self._shortcut_actions.append(action)
+
+    def keyPressEvent(self, event):
+        """Fallback routing for keys if Qt shortcut dispatch is interrupted."""
+        from PySide6.QtWidgets import QApplication, QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox
+        key=event.key(); mods=event.modifiers()
+        ctrl=bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift=bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        focus=QApplication.focusWidget()
+        editable=isinstance(focus,(QLineEdit,QTextEdit,QPlainTextEdit,QSpinBox,QDoubleSpinBox)) or (isinstance(focus,QComboBox) and focus.isEditable())
+        if ctrl and shift and key==Qt.Key.Key_S: self.save_project_as(); event.accept(); return
+        if ctrl and key==Qt.Key.Key_S: self.save_project(); event.accept(); return
+        if ctrl and key==Qt.Key.Key_N: self.new_project(); event.accept(); return
+        if ctrl and key==Qt.Key.Key_O: self.open_project(); event.accept(); return
+        if ctrl and key==Qt.Key.Key_D: self.duplicate_selected(); event.accept(); return
+        if ctrl and key==Qt.Key.Key_0: self.zoom_reset(); event.accept(); return
+        if key==Qt.Key.Key_F5: self.run_calculation(); event.accept(); return
+        if key==Qt.Key.Key_Escape: self.clear_selection(); event.accept(); return
+        if not editable and key==Qt.Key.Key_F: self.zoom_fit(); event.accept(); return
+        if not editable and key==Qt.Key.Key_Delete: self.delete_selected(); event.accept(); return
+        super().keyPressEvent(event)
 
     def clear_selection(self):
         self.sel_rods=set(); self.sel_nodes=set(); self._derive_selection()
@@ -381,12 +491,17 @@ class RosaCAD(QMainWindow):
         edit=QLineEdit("" if value is None else fmt(value))
         edit.setPlaceholderText("Не изменять" if value is None else "")
         edit.editingFinished.connect(lambda e=edit,k=key:self.field_changed(e,k))
+        edit.returnPressed.connect(self._enter_apply_fields)
         self.panel_layout.addWidget(edit); self.entries[key]=edit
 
     def refresh_panel(self):
         if not hasattr(self,"panel_layout"):return
         self.clear_panel()
         if self.selected_type=="rod":
+            if not self.project["rods"]:
+                self.selected_type=None; self.selected_index=0; return
+            if not isinstance(self.selected_index, int) or self.selected_index < 0 or self.selected_index >= len(self.project["rods"]):
+                self.selected_index = 0
             i=self.selected_index; rod=self.project["rods"][i]
             self.panel_title.setText(f"Стержень {i+1}")
             self.section("Геометрия и материал")
@@ -394,6 +509,10 @@ class RosaCAD(QMainWindow):
             self.section("Распределённая нагрузка"); self.add_field("q",ROD_TITLES["q"],rod["q"])
             self.panel_layout.addWidget(self.make_button("Применить изменения",self.apply_fields,True))
         elif self.selected_type=="node":
+            if not self.project["nodes"]:
+                self.selected_type=None; self.selected_index=0; return
+            if not isinstance(self.selected_index, int) or self.selected_index < 0 or self.selected_index >= len(self.project["nodes"]):
+                self.selected_index = 0
             i=self.selected_index; node=self.project["nodes"][i]
             self.panel_title.setText(f"Узел {i+1}")
             self.add_field("F","Продольная сила F, Н (+ вправо)",node["F"])
@@ -436,6 +555,14 @@ class RosaCAD(QMainWindow):
             help_text.setWordWrap(True); help_text.setStyleSheet(f"background:{LIGHT}; padding:8px; border-radius:8px; color:{TEXT};")
             self.panel_layout.addWidget(help_text)
         self.panel_layout.addStretch()
+
+    def _enter_apply_fields(self):
+        # Enter should commit the current edit: apply a single selection or the
+        # filled values for a multi-selection without requiring a button click.
+        if self.selected_type == "multi":
+            self.apply_batch()
+        else:
+            self.apply_fields()
 
     def field_changed(self,edit,key):
         if self.selected_type=="multi" and not edit.text().strip():return
@@ -562,7 +689,16 @@ class RosaCAD(QMainWindow):
         if len(indexes)>=len(self.project["rods"]):
             QMessageBox.information(self,"Удаление","Нельзя удалить все стержни — в модели должен остаться хотя бы один.");return
         names=", ".join(str(i+1) for i in sorted(indexes))
-        if QMessageBox.question(self,"Удаление",f"Удалить стержни: {names}?")!=QMessageBox.StandardButton.Yes:return
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setWindowTitle("Удаление")
+        msg.setText(f"Удалить стержни: {names}?")
+        btn_yes = msg.addButton("Да", QMessageBox.ButtonRole.YesRole)
+        msg.addButton("Нет", QMessageBox.ButtonRole.NoRole)
+        msg.setDefaultButton(btn_yes)
+        msg.exec()
+        if msg.clickedButton() is not btn_yes:
+            return
         for i in sorted(indexes,reverse=True):
             left,right=self.project["nodes"][i],self.project["nodes"][i+1]
             left["F"]=float(left["F"])+float(right["F"])
@@ -623,8 +759,9 @@ class RosaCAD(QMainWindow):
 
     def new_project(self):
         if not self.ask_save_current():return
-        self.project=empty_project();self.project_path=None
-        self.sel_rods=set();self.sel_nodes=set();self._mark_project_saved();self.show_editor()
+        self.project=empty_project();self.project_path=None;self.last_results=None;self.last_solver=None
+        self.sel_rods=set();self.sel_nodes=set();self._mark_project_saved()
+        self.show_editor("Создаём новый проект…")
 
     def open_project(self):
         default_dir = str(Path.home() / "Documents" / "ROSA CAD Projects")
@@ -640,29 +777,32 @@ class RosaCAD(QMainWindow):
         except Exception:QMessageBox.information(self,"ROSA CAD","Последний сохранённый проект не найден.")
 
     def load_project(self,path):
-        progress = QProgressDialog("Открываем проект…", None, 0, 0, self)
-        progress.setWindowTitle("ROSA CAD")
-        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)
-        progress.show()
-        from PySide6.QtWidgets import QApplication
-        QApplication.processEvents()
+        # Чтение и проверка JSON не требуют отдельного модального окна.
+        # Не вызываем processEvents() посреди смены состояния проекта:
+        # это исключает повторный вход в обработчики и зависшие блокировки.
         try:
             data=json.loads(Path(path).read_text(encoding="utf-8"))
             validate_project(data)
             for rod in data["rods"]:
-                for key in ROD_KEYS:rod[key]=float(rod[key])
+                for key in ROD_KEYS:
+                    rod[key]=float(rod[key])
             for node in data["nodes"]:
-                node["F"]=float(node["F"]);node["support"]=bool(node["support"])
+                node["F"]=float(node["F"])
+                node["support"]=bool(node["support"])
             data.setdefault("name",Path(path).stem)
         except Exception as e:
-            progress.close()
-            QMessageBox.critical(self,"Ошибка открытия проекта",str(e));return
-        progress.close()
-        self.project=data;self.project_path=path;self.sel_rods=set();self.sel_nodes=set()
+            QMessageBox.critical(self,"Ошибка открытия проекта",str(e))
+            return
+
+        self.project=data
+        self.project_path=path
+        self.last_results=None
+        self.last_solver=None
+        self.sel_rods=set()
+        self.sel_nodes=set()
         self._mark_project_saved()
-        self.remember_last_project();self.show_editor()
+        self.remember_last_project()
+        self.show_editor("Открываем проект…")
 
     def remember_last_project(self):
         if not self.project_path:return
@@ -697,7 +837,22 @@ class RosaCAD(QMainWindow):
     def save_project_as(self):return self.save_project(True)
 
     def back_home(self):
-        if not self.ask_save_current(): return
+        if not self.ask_save_current():
+            return
+        # После выхода на главную текущая сессия проекта завершается.
+        # Если пользователь выбрал «Нет», не оставляем отвергнутые изменения
+        # в self.project: иначе следующий запуск нового/последнего проекта
+        # повторно спрашивает о сохранении и может пытаться сохранить
+        # проект без корректного пути.
+        self.project = None
+        self.project_path = None
+        self.last_results = None
+        self.last_solver = None
+        self._saved_snapshot = None
+        self.sel_rods = set()
+        self.sel_nodes = set()
+        self.selected_type = None
+        self.selected_index = None
         self.show_home()
 
     def closeEvent(self, event):
@@ -705,3 +860,27 @@ class RosaCAD(QMainWindow):
             event.accept()
         else:
             event.ignore()
+
+    def _on_mode_tab_changed(self, idx):
+        if idx == 0 and hasattr(self, "view"):
+            QTimer.singleShot(30, self.view._rebuild_after_resize)
+
+    def run_calculation(self):
+        # Фиксируем несохранённый ввод в активном поле свойств, если пользователь редактировал его
+        if self.selected_type in ("rod", "node") and hasattr(self, "entries") and self.entries:
+            if not self.apply_fields():
+                return
+        try:
+            self.validate_model()
+            solver = RosaSolver(self.project)
+            results = solver.solve()
+            self.last_solver = solver
+            self.last_results = results
+            if hasattr(self, "postprocessor"):
+                self.postprocessor.load_results(solver, results)
+                self.mode_tabs.setCurrentIndex(1)
+            self.status("Расчёт успешно выполнен. Результаты открыты в постпроцессоре.", GREEN)
+            self.play("success")
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка расчёта", str(e))
+            self.status(str(e), RED)

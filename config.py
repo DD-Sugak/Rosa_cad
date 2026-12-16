@@ -48,7 +48,9 @@ def parse_number(value, key):
     return number
 
 def default_rod(length=1.0):
-    return {"L":float(length), "A":0.01, "E":2.1e11, "sigma":2.4e8, "q":0.0}
+    """Параметры нового стержня по умолчанию."""
+    return {"L":float(length), "A":1.0, "E":1.0, "sigma":1.0, "q":0.0}
+
 
 def empty_project():
     return {"name":"Новый проект", "rods":[default_rod(1.0)],
@@ -102,23 +104,16 @@ def stylesheet():
     QPushButton:pressed {{ background:{PINK}; }}
     QPushButton#primary {{ background:{PINK}; color:{BTN_TEXT}; border:2px solid {DARK}; }}
     QPushButton#primary:hover {{ background:#f2a4ca; }}
-    QCheckBox {{ spacing:8px; }}
-    QCheckBox::indicator {{
-      width:17px; height:17px; background:#ffffff;
-      border:1px solid {DARK}; border-radius:3px;
-    }}
-    QCheckBox::indicator:checked {{
-      background:#ffffff; border:2px solid {DARK};
-      image: url('{(ASSETS / "checkmark.png").as_posix()}');
-    }}
-    QCheckBox::indicator:unchecked {{ background:#ffffff; }}
-    QCheckBox::indicator:checked:hover, QCheckBox::indicator:unchecked:hover {{
-      border:2px solid {PINK};
-    }}
+    /* Индикаторы рисуются PinkIndicatorStyle через QPainter. */
+    QCheckBox {{ spacing:8px; padding:2px; background:transparent; color:{TEXT}; }}
+    QRadioButton {{ spacing:8px; background:transparent; color:{TEXT}; }}
     QLineEdit, QSpinBox, QDoubleSpinBox, QListWidget, QTreeWidget {{
       background:{WHITE}; border:1px solid #e6b5ce; border-radius:6px; padding:5px;
       selection-background-color:{PINK}; selection-color:{TEXT};
     }}
+    QComboBox {{ background:{WHITE}; color:{TEXT}; border:1px solid #e6b5ce; border-radius:6px; padding:5px 8px; }}
+    QComboBox QAbstractItemView {{ background:{WHITE}; color:{TEXT}; selection-background-color:{PINK}; selection-color:{TEXT}; border:1px solid {DARK}; padding:3px; }}
+    QComboBox QAbstractItemView::item {{ min-height:24px; padding:4px; }}
     QTabBar::tab {{ background:{LIGHT}; padding:7px 14px; border:1px solid #e6b5ce; }}
     QTabBar::tab:selected {{ background:{PANEL}; color:{DARK}; }}
     QStatusBar {{ background:{LIGHT}; }}
